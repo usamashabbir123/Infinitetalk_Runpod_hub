@@ -8,9 +8,6 @@ on:
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write        # needed to push to ghcr.io using the built-in token
 
     steps:
       - name: Checkout repo
@@ -31,21 +28,12 @@ jobs:
           docker system prune -af
           df -h
 
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}   # auto-provided by GitHub, no setup needed
-
-      # The Dockerfile's FROM line pulls a base image from Docker Hub. GitHub Actions'
-      # shared runner IPs are heavily used across many people's builds, so Docker Hub's
-      # anonymous pull rate limit gets hit often (this is what caused the
-      # "toomanyrequests" error). Logging in with a real Docker Hub account raises the
-      # quota substantially. Requires two repo secrets: DOCKERHUB_USERNAME and
-      # DOCKERHUB_TOKEN (Settings -> Secrets and variables -> Actions -> New repository
-      # secret). DOCKERHUB_TOKEN should be an access token, not your account password
-      # (Docker Hub -> Account Settings -> Security -> New Access Token).
+      # Switched from GHCR to Docker Hub (2026-08-30): RunPod's own pull of the final
+      # image from ghcr.io kept hitting "toomanyrequests" even after adding registry
+      # credentials there. Docker Hub is used both to pull the Dockerfile's FROM base
+      # image (avoids the earlier anonymous-pull rate limit during the build) AND to
+      # push the final image, so RunPod only ever needs ONE set of Docker Hub
+      # credentials for everything -- one less moving part than juggling two registries.
       - name: Log in to Docker Hub
         uses: docker/login-action@v3
         with:
@@ -61,5 +49,5 @@ jobs:
           # "latest" pointer plus a traceable per-commit tag if you ever need to roll
           # back to a specific build.
           tags: |
-            ghcr.io/${{ github.repository_owner }}/infinitetalk-runpod:latest
-            ghcr.io/${{ github.repository_owner }}/infinitetalk-runpod:${{ github.sha }}
+            docker.io/${{ secrets.DOCKERHUB_USERNAME }}/infinitetalk-runpod:latest
+            docker.io/${{ secrets.DOCKERHUB_USERNAME }}/infinitetalk-runpod:${{ github.sha }}
