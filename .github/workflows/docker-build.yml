@@ -1,0 +1,51 @@
+name: Build and push InfiniteTalk image
+
+on:
+  push:
+    branches: [main]        # change if your patched code is on a different branch
+  workflow_dispatch: {}     # lets you manually re-trigger from the GitHub Actions tab
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write        # needed to push to ghcr.io using the built-in token
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      # This Dockerfile downloads several multi-GB model files via `wget` during the
+      # build. GitHub's free hosted runners have only ~14GB of usable disk by default,
+      # which real ML images this size can blow through. This step removes unused
+      # preinstalled tooling (Android SDK, .NET, Haskell, etc.) to reclaim ~20-30GB
+      # before the build starts. If the build still fails with "no space left on
+      # device", that's the next thing to address (e.g. a larger paid runner).
+      - name: Free up disk space on the runner
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          docker system prune -af
+          df -h
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}   # auto-provided by GitHub, no setup needed
+
+      - name: Build and push image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          # Tags both "latest" and the commit SHA, so you always have a stable
+          # "latest" pointer plus a traceable per-commit tag if you ever need to roll
+          # back to a specific build.
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/infinitetalk-runpod:latest
+            ghcr.io/${{ github.repository_owner }}/infinitetalk-runpod:${{ github.sha }}
