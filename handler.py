@@ -524,17 +524,50 @@ def handler(job):
     ws.close()
     logger.info("웹소켓 연결 종료")
 
-    # 비디오가 없는 경우 처리
+    # ------------------------------------------------------------------
+    # ⭐ PATCHED 2026-08-30: the original code below grabbed the FIRST non-empty
+    # node's video and stopped -- with no logic to distinguish a silent/short
+    # video-only pass from the real audio-muxed result. Real jobs produce
+    # multiple outputs (observed: a short video-only file at one node AND a
+    # longer "-audio.mp4" file at another, downstream, node); the old code
+    # picked whichever iterated first, which was often the WRONG one.
+    #
+    # Fix: collect every candidate across every node, prefer any path whose
+    # filename contains "-audio" (the audio-muxed result), and if none is
+    # found fall back to the single largest file (a video-only pass and an
+    # audio-muxed pass of the same content differ in size, so the largest is
+    # the more complete result).
+    # ------------------------------------------------------------------
     output_video_path = None
     logger.info("출력 비디오 검색 중...")
 
+    all_candidates = []
     for node_id in videos:
         if videos[node_id]:
-            output_video_path = videos[node_id][0]
-            logger.info(f"노드 {node_id}에서 출력 비디오 발견: {output_video_path}")
-            break
+            for path in videos[node_id]:
+                logger.info(f"노드 {node_id}에서 후보 비디오 발견: {path}")
+                all_candidates.append((node_id, path))
         else:
             logger.info(f"노드 {node_id}는 비어있음")
+
+    if all_candidates:
+        audio_candidates = [
+            (n, p) for n, p in all_candidates if "-audio" in os.path.basename(p)
+        ]
+        if audio_candidates:
+            node_id, output_video_path = audio_candidates[0]
+            logger.info(f"오디오가 포함된 비디오 선택: 노드 {node_id} -> {output_video_path}")
+        else:
+            node_id, output_video_path = max(
+                all_candidates,
+                key=lambda np: os.path.getsize(np[1]) if os.path.exists(np[1]) else 0,
+            )
+            logger.info(
+                f"'-audio' 파일 없음 -- 가장 큰 파일 선택: 노드 {node_id} -> {output_video_path}"
+            )
+    # ------------------------------------------------------------------
+    # END PATCH
+    # ------------------------------------------------------------------
 
     if not output_video_path:
         logger.error("출력 비디오를 찾을 수 없습니다. 모든 노드가 비어있습니다.")
