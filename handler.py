@@ -11,6 +11,9 @@ import binascii  # Base64 에러 처리를 위해 import
 import subprocess
 import librosa
 import shutil
+import mimetypes
+import boto3
+from botocore.exceptions import NoCredentialsError
 
 # 로깅 설정
 logging.basicConfig(level=logging.INFO)
@@ -28,6 +31,22 @@ def truncate_base64_for_log(base64_str, max_length=50):
 
 server_address = os.getenv("SERVER_ADDRESS", "127.0.0.1")
 client_id = str(uuid.uuid4())
+
+# PATCH: ComfyUI's LoadImage/LoadAudio nodes validate that the given filename resolves
+# inside ComfyUI's OWN registered input/ directory (VALIDATE_INPUTS) -- an arbitrary
+# task_id-based path elsewhere on disk fails with "Custom validation failed for node:
+# X - Invalid Y file" even though the file genuinely exists. Stage every input file into
+# ComfyUI's input dir under a unique name and reference it by bare filename instead.
+COMFYUI_INPUT_DIR = "/ComfyUI/input"
+
+
+def _stage_for_comfyui(local_path, task_id):
+    os.makedirs(COMFYUI_INPUT_DIR, exist_ok=True)
+    dest_name = f"{task_id}_{os.path.basename(local_path)}"
+    dest_path = os.path.join(COMFYUI_INPUT_DIR, dest_name)
+    shutil.copy(local_path, dest_path)
+    logger.info(f"✅ ComfyUI input 디렉토리로 복사: {local_path} -> {dest_path}")
+    return dest_name
 
 
 def download_file_from_url(url, output_path):
@@ -57,11 +76,59 @@ def download_file_from_url(url, output_path):
         raise Exception(f"다운로드 중 오류 발생: {e}")
 
 
+def detect_file_type(data):
+    """바이트 데이터에서 파일 타입 감지"""
+    if data.startswith(b'\xff\xd8'):
+        return '.jpg'
+    if data.startswith(b'\x89PNG\r\n\x1a\n'):
+        return '.png'
+    if data.startswith(b'RIFF') and data[8:12] == b'WEBP':
+        return '.webp'
+    if data.startswith(b'RIFF') and data[8:12] == b'WAVE':
+        return '.wav'
+    if data.startswith(b'ID3') or data.startswith(b'\xff\xfb') or data.startswith(b'\xff\xf3') or data.startswith(b'\xff\xf2'):
+        return '.mp3'
+    if data.startswith(b'\x00\x00\x00\x18ftypmp42') or data.startswith(b'\x00\x00\x00\x20ftypmp42'):
+        return '.mp4'
+    if data.startswith(b'\x00\x00\x00\x14ftypm4a') or data.startswith(b'\x00\x00\x00\x20ftypM4A'):
+         return '.m4a'
+    return None
+
 def save_base64_to_file(base64_data, temp_dir, output_filename):
     """Base64 데이터를 파일로 저장하는 함수"""
     try:
+        original_output_filename = output_filename
+        # data URI 스킴 처리 (예: data:image/png;base64,...)
+        is_data_uri = False
+        if ',' in base64_data[:100]: # Heuristic to check for data URI header
+            parts = base64_data.split(',', 1)
+            if len(parts) == 2:
+                header, base64_data_content = parts
+                if 'data:' in header and ';base64' in header:
+                    is_data_uri = True
+                    # 헤더에서 확장자 추출 시도
+                    mime_type = header.split(':')[1].split(';')[0]
+                    ext = mimetypes.guess_extension(mime_type)
+                    if ext:
+                        base_name = os.path.splitext(output_filename)[0]
+                        # .jpe -> .jpg 변환 처리
+                        if ext == '.jpe': ext = '.jpg'
+                        output_filename = f"{base_name}{ext}"
+                        logger.info(f"Base64 헤더에서 확장자 감지: {ext}")
+                    base64_data = base64_data_content # Update base64_data to just the content
+
         # Base64 문자열 디코딩
         decoded_data = base64.b64decode(base64_data)
+        
+        # 헤더가 없었거나 헤더에서 확장자를 찾지 못했다면 매직 넘버로 확장자 감지 시도
+        if not is_data_uri or output_filename == original_output_filename:
+             detected_ext = detect_file_type(decoded_data)
+             if detected_ext:
+                 base_name = os.path.splitext(output_filename)[0]
+                 new_filename = f"{base_name}{detected_ext}"
+                 if new_filename != output_filename:
+                     logger.info(f"Base64 데이터에서 확장자 감지: {original_output_filename} -> {new_filename}")
+                     output_filename = new_filename
 
         # 디렉토리가 존재하지 않으면 생성
         os.makedirs(temp_dir, exist_ok=True)
@@ -78,6 +145,34 @@ def save_base64_to_file(base64_data, temp_dir, output_filename):
         raise Exception(f"Base64 디코딩 실패: {e}")
 
 
+
+def get_extension_from_url(url):
+    """URL에서 파일 확장자를 감지하는 함수"""
+    try:
+        # 1. URL 경로에서 확장자 추출 시도
+        parsed = urllib.parse.urlparse(url)
+        path = parsed.path
+        ext = os.path.splitext(path)[1].lower()
+        if ext in ['.jpg', '.jpeg', '.png', '.webp', '.mp3', '.wav', '.m4a', '.mp4']:
+            return ext
+        
+        # 2. 헤더에서 Content-Type 확인 (HEAD 요청)
+        req = urllib.request.Request(url, method='HEAD')
+        req.add_header('User-Agent', 'Mozilla/5.0')
+        with urllib.request.urlopen(req, timeout=5) as response:
+            content_type = response.info().get_content_type()
+            ext = mimetypes.guess_extension(content_type)
+            if ext == '.jpe': 
+                return '.jpg'
+            if ext: 
+                return ext
+            
+    except Exception as e:
+        logger.warning(f"확장자 감지 실패: {e}")
+    
+    return None
+
+
 def process_input(input_data, temp_dir, output_filename, input_type):
     """입력 데이터를 처리하여 파일 경로를 반환하는 함수"""
     if input_type == "path":
@@ -87,6 +182,16 @@ def process_input(input_data, temp_dir, output_filename, input_type):
     elif input_type == "url":
         # URL인 경우 다운로드
         logger.info(f"🌐 URL 입력 처리: {input_data}")
+        
+        # 확장자 감지 및 적용
+        detected_ext = get_extension_from_url(input_data)
+        if detected_ext:
+            base_name = os.path.splitext(output_filename)[0]
+            new_filename = f"{base_name}{detected_ext}"
+            if new_filename != output_filename:
+                logger.info(f"감지된 확장자 적용: {output_filename} -> {new_filename}")
+                output_filename = new_filename
+
         os.makedirs(temp_dir, exist_ok=True)
         file_path = os.path.abspath(os.path.join(temp_dir, output_filename))
         return download_file_from_url(input_data, file_path)
@@ -98,7 +203,7 @@ def process_input(input_data, temp_dir, output_filename, input_type):
         raise Exception(f"지원하지 않는 입력 타입: {input_type}")
 
 
-def queue_prompt(prompt, input_type="image", person_count="single"):
+def queue_prompt(prompt):
     url = f"http://{server_address}:8188/prompt"
     logger.info(f"Queueing prompt to: {url}")
     p = {"prompt": prompt, "client_id": client_id}
@@ -106,29 +211,15 @@ def queue_prompt(prompt, input_type="image", person_count="single"):
 
     # 디버깅을 위해 워크플로우 내용 로깅
     logger.info(f"워크플로우 노드 수: {len(prompt)}")
-    if input_type == "image":
-        logger.info(
-            f"이미지 노드(284) 설정: {prompt.get('284', {}).get('inputs', {}).get('image', 'NOT_FOUND')}"
-        )
-    else:
-        logger.info(
-            f"비디오 노드(228) 설정: {prompt.get('228', {}).get('inputs', {}).get('video', 'NOT_FOUND')}"
-        )
+    logger.info(
+        f"이미지 노드(284) 설정: {prompt.get('284', {}).get('inputs', {}).get('image', 'NOT_FOUND')}"
+    )
     logger.info(
         f"오디오 노드(125) 설정: {prompt.get('125', {}).get('inputs', {}).get('audio', 'NOT_FOUND')}"
     )
     logger.info(
         f"텍스트 노드(241) 설정: {prompt.get('241', {}).get('inputs', {}).get('positive_prompt', 'NOT_FOUND')}"
     )
-    if person_count == "multi":
-        if "307" in prompt:
-            logger.info(
-                f"두 번째 오디오 노드(307) 설정: {prompt.get('307', {}).get('inputs', {}).get('audio', 'NOT_FOUND')}"
-            )
-        elif "313" in prompt:
-            logger.info(
-                f"두 번째 오디오 노드(313) 설정: {prompt.get('313', {}).get('inputs', {}).get('audio', 'NOT_FOUND')}"
-            )
 
     req = urllib.request.Request(url, data=data)
     req.add_header("Content-Type", "application/json")
@@ -163,8 +254,8 @@ def get_history(prompt_id):
         return json.loads(response.read())
 
 
-def get_videos(ws, prompt, input_type="image", person_count="single"):
-    prompt_id = queue_prompt(prompt, input_type, person_count)["prompt_id"]
+def get_videos(ws, prompt):
+    prompt_id = queue_prompt(prompt)["prompt_id"]
     logger.info(f"워크플로우 실행 시작: prompt_id={prompt_id}")
 
     output_videos = {}
@@ -221,18 +312,9 @@ def load_workflow(workflow_path):
         return json.load(file)
 
 
-def get_workflow_path(input_type, person_count):
-    """input_type과 person_count에 따라 적절한 워크플로우 파일 경로를 반환"""
-    if input_type == "image":
-        if person_count == "single":
-            return "/I2V_single.json"
-        else:  # multi
-            return "/I2V_multi.json"
-    else:  # video
-        if person_count == "single":
-            return "/V2V_single.json"
-        else:  # multi
-            return "/V2V_multi.json"
+def get_workflow_path():
+    """워크플로우 파일 경로를 반환"""
+    return "workflow/i2v.json"
 
 
 def get_audio_duration(audio_path):
@@ -245,35 +327,86 @@ def get_audio_duration(audio_path):
         return None
 
 
-def calculate_max_frames_from_audio(wav_path, wav_path_2=None, fps=25):
+def calculate_max_frames_from_audio(wav_path, fps=25):
     """오디오 길이를 기반으로 max_frames를 계산"""
-    durations = []
-
-    # 첫 번째 오디오 길이 계산
-    duration1 = get_audio_duration(wav_path)
-    if duration1 is not None:
-        durations.append(duration1)
-        logger.info(f"첫 번째 오디오 길이: {duration1:.2f}초")
-
-    # 두 번째 오디오 길이 계산 (multi person인 경우)
-    if wav_path_2:
-        duration2 = get_audio_duration(wav_path_2)
-        if duration2 is not None:
-            durations.append(duration2)
-            logger.info(f"두 번째 오디오 길이: {duration2:.2f}초")
-
-    if not durations:
+    # 오디오 길이 계산
+    duration = get_audio_duration(wav_path)
+    if duration is None:
         logger.warning("오디오 길이를 계산할 수 없습니다. 기본값 81을 사용합니다.")
         return 81
 
-    # 가장 긴 오디오 길이를 기준으로 max_frames 계산
-    max_duration = max(durations)
-    max_frames = int(max_duration * fps) + 81
+    # 오디오 길이를 기준으로 max_frames 계산
+    max_frames = int(duration * fps) + 81
 
     logger.info(
-        f"가장 긴 오디오 길이: {max_duration:.2f}초, 계산된 max_frames: {max_frames}"
+        f"오디오 길이: {duration:.2f}초, 계산된 max_frames: {max_frames}"
     )
     return max_frames
+
+
+def upload_to_r2(video_data, file_name):
+    """
+    비디오 데이터를 Cloudflare R2에 업로드하고 URL을 반환합니다.
+    환경변수 R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET_NAME이 필요합니다.
+    """
+    try:
+        account_id = os.environ.get('R2_ACCOUNT_ID')
+        access_key = os.environ.get('R2_ACCESS_KEY_ID')
+        secret_key = os.environ.get('R2_SECRET_ACCESS_KEY')
+        bucket_name = os.environ.get('R2_BUCKET_NAME')
+        custom_domain = os.environ.get('R2_CUSTOM_DOMAIN')
+
+        if not all([account_id, access_key, secret_key, bucket_name]):
+            logger.error("R2 업로드를 위한 환경변수가 설정되지 않았습니다.")
+            return None
+
+        s3_client = boto3.client(
+            's3',
+            endpoint_url=f'https://{account_id}.r2.cloudflarestorage.com',
+            aws_access_key_id=access_key,
+            aws_secret_access_key=secret_key
+        )
+
+        # Base64 디코딩 (이미 바이트로 넘어오면 그대로 사용)
+        if isinstance(video_data, str):
+            try:
+                video_bytes = base64.b64decode(video_data)
+            except binascii.Error:
+                video_bytes = video_data.encode('utf-8')
+        else:
+            video_bytes = video_data
+
+        s3_client.put_object(
+            Bucket=bucket_name,
+            Key=file_name,
+            Body=video_bytes,
+            ContentType='video/mp4'
+        )
+        
+        if custom_domain:
+            url = f"{custom_domain}/{file_name}"
+            # http/https prefix check
+            if not url.startswith("http"):
+                 url = f"https://{url}"
+            logger.info(f"✅ R2 업로드 성공 (Public URL): {url}")
+            return url
+        else:
+            # Custom Domain이 없는 경우 Presigned URL 생성 (1시간 유효)
+            try:
+                url = s3_client.generate_presigned_url(
+                    ClientMethod='get_object',
+                    Params={'Bucket': bucket_name, 'Key': file_name},
+                    ExpiresIn=3600
+                )
+                logger.info(f"✅ R2 업로드 성공 (Presigned URL): {url}")
+                return url
+            except Exception as e:
+                logger.error(f"❌ Presigned URL 생성 실패: {e}")
+                return None
+
+    except Exception as e:
+        logger.error(f"❌ R2 업로드 중 오류 발생: {e}")
+        return None
 
 
 def handler(job):
@@ -281,66 +414,38 @@ def handler(job):
 
     # job_input을 로깅할 때 base64 데이터는 truncate해서 출력
     log_input = job_input.copy()
-    for key in ["image_base64", "video_base64", "wav_base64", "wav_base64_2"]:
+    for key in ["image_base64", "video_base64", "wav_base64"]:
         if key in log_input:
             log_input[key] = truncate_base64_for_log(log_input[key])
 
     logger.info(f"Received job input: {log_input}")
     task_id = f"task_{uuid.uuid4()}"
 
-    # 입력 타입과 인물 수 확인
-    input_type = job_input.get("input_type", "image")  # "image" 또는 "video"
-    person_count = job_input.get("person_count", "single")  # "single" 또는 "multi"
-
-    logger.info(f"워크플로우 타입: {input_type}, 인물 수: {person_count}")
-
     # 워크플로우 파일 경로 결정
-    workflow_path = get_workflow_path(input_type, person_count)
+    workflow_path = get_workflow_path()
     logger.info(f"사용할 워크플로우: {workflow_path}")
 
-    # 이미지/비디오 입력 처리
+    # 이미지 입력 처리 (image_path, image_url, image_base64 중 하나만 사용)
     media_path = None
-    if input_type == "image":
-        # 이미지 입력 처리 (image_path, image_url, image_base64 중 하나만 사용)
-        if "image_path" in job_input:
-            media_path = process_input(
-                job_input["image_path"], task_id, "input_image.jpg", "path"
-            )
-        elif "image_url" in job_input:
-            media_path = process_input(
-                job_input["image_url"], task_id, "input_image.jpg", "url"
-            )
-        elif "image_base64" in job_input:
-            media_path = process_input(
-                job_input["image_base64"], task_id, "input_image.jpg", "base64"
-            )
-        else:
-            # 기본값 사용
-            media_path = "/examples/image.jpg"
-            logger.info("기본 이미지 파일을 사용합니다: /examples/image.jpg")
-    else:  # video
-        # 비디오 입력 처리 (video_path, video_url, video_base64 중 하나만 사용)
-        if "video_path" in job_input:
-            media_path = process_input(
-                job_input["video_path"], task_id, "input_video.mp4", "path"
-            )
-        elif "video_url" in job_input:
-            media_path = process_input(
-                job_input["video_url"], task_id, "input_video.mp4", "url"
-            )
-        elif "video_base64" in job_input:
-            media_path = process_input(
-                job_input["video_base64"], task_id, "input_video.mp4", "base64"
-            )
-        else:
-            # 기본값 사용 (비디오가 없는 경우 기본 이미지 사용)
-            media_path = "/examples/image.jpg"
-            logger.info("기본 이미지 파일을 사용합니다: /examples/image.jpg")
+    if "image_path" in job_input:
+        media_path = process_input(
+            job_input["image_path"], task_id, "input_image.jpg", "path"
+        )
+    elif "image_url" in job_input:
+        media_path = process_input(
+            job_input["image_url"], task_id, "input_image.jpg", "url"
+        )
+    elif "image_base64" in job_input:
+        media_path = process_input(
+            job_input["image_base64"], task_id, "input_image.jpg", "base64"
+        )
+    else:
+        # 기본값 사용
+        media_path = "/examples/image.jpg"
+        logger.info("기본 이미지 파일을 사용합니다: /examples/image.jpg")
 
     # 오디오 입력 처리 (wav_path, wav_url, wav_base64 중 하나만 사용)
     wav_path = None
-    wav_path_2 = None  # 다중 인물용 두 번째 오디오
-
     if "wav_path" in job_input:
         wav_path = process_input(
             job_input["wav_path"], task_id, "input_audio.wav", "path"
@@ -358,25 +463,6 @@ def handler(job):
         wav_path = "/examples/audio.mp3"
         logger.info("기본 오디오 파일을 사용합니다: /examples/audio.mp3")
 
-    # 다중 인물용 두 번째 오디오 처리
-    if person_count == "multi":
-        if "wav_path_2" in job_input:
-            wav_path_2 = process_input(
-                job_input["wav_path_2"], task_id, "input_audio_2.wav", "path"
-            )
-        elif "wav_url_2" in job_input:
-            wav_path_2 = process_input(
-                job_input["wav_url_2"], task_id, "input_audio_2.wav", "url"
-            )
-        elif "wav_base64_2" in job_input:
-            wav_path_2 = process_input(
-                job_input["wav_base64_2"], task_id, "input_audio_2.wav", "base64"
-            )
-        else:
-            # 기본값 사용 (첫 번째 오디오와 동일)
-            wav_path_2 = wav_path
-            logger.info("두 번째 오디오가 없어 첫 번째 오디오를 사용합니다.")
-
     # 필수 필드 검증 및 기본값 설정
     prompt_text = job_input.get("prompt", "A person talking naturally")
     width = job_input.get("width", 512)
@@ -388,9 +474,7 @@ def handler(job):
         logger.info(
             "max_frame이 입력되지 않았습니다. 오디오 길이를 기반으로 자동 계산합니다."
         )
-        max_frame = calculate_max_frames_from_audio(
-            wav_path, wav_path_2 if person_count == "multi" else None
-        )
+        max_frame = calculate_max_frames_from_audio(wav_path)
     else:
         logger.info(f"사용자 지정 max_frame: {max_frame}")
 
@@ -399,8 +483,7 @@ def handler(job):
     )
     logger.info(f"미디어 경로: {media_path}")
     logger.info(f"오디오 경로: {wav_path}")
-    if person_count == "multi":
-        logger.info(f"두 번째 오디오 경로: {wav_path_2}")
+
 
     prompt = load_workflow(workflow_path)
 
@@ -412,25 +495,18 @@ def handler(job):
     logger.info(f"🔧 설정: force_offload={force_offload}")
 
     # 2. WanVideoSampler 노드에 force_offload 파라미터 주입
-    sampler_node_id = None
-    preferred_id = "128"
+    sampler_nodes = []
+    
+    # 모든 WanVideoSampler 노드 찾기
+    for node_id, node_data in prompt.items():
+        if node_data.get("class_type") in ["WanVideoSampler", "WanVideoSamplerv2"]:
+            sampler_nodes.append(node_id)
 
-    # 효율성을 위해 먼저 선호 ID(128) 확인
-    if preferred_id in prompt and prompt[preferred_id].get("class_type") == "WanVideoSampler":
-        sampler_node_id = preferred_id
-    else:
-        # ID가 다른 경우 class type으로 검색 (폴백)
-        for node_id, node_data in prompt.items():
-            if node_data.get("class_type") == "WanVideoSampler":
-                sampler_node_id = node_id
-                break
-
-    # sampler 노드를 찾은 경우 force_offload 파라미터 주입
-    if sampler_node_id:
-        # setdefault를 사용하여 'inputs' 딕셔너리가 없으면 생성
-        inputs = prompt[sampler_node_id].setdefault("inputs", {})
-        inputs["force_offload"] = force_offload
-        logger.info(f"✅ 노드 {sampler_node_id} (WanVideoSampler) 업데이트됨: force_offload={force_offload}")
+    if sampler_nodes:
+        for node_id in sampler_nodes:
+            inputs = prompt[node_id].setdefault("inputs", {})
+            inputs["force_offload"] = force_offload
+            logger.info(f"✅ 노드 {node_id} ({prompt[node_id].get('class_type')}) 업데이트됨: force_offload={force_offload}")
     else:
         logger.warning("⚠️ 경고: WanVideoSampler 노드를 찾을 수 없습니다. 워크플로우 기본값을 사용합니다.")
     # ------------------------------------------------------------------
@@ -444,53 +520,20 @@ def handler(job):
         logger.error(f"오디오 파일이 존재하지 않습니다: {wav_path}")
         return {"error": f"오디오 파일을 찾을 수 없습니다: {wav_path}"}
 
-    if person_count == "multi" and wav_path_2 and not os.path.exists(wav_path_2):
-        logger.error(f"두 번째 오디오 파일이 존재하지 않습니다: {wav_path_2}")
-        return {"error": f"두 번째 오디오 파일을 찾을 수 없습니다: {wav_path_2}"}
+
 
     logger.info(f"미디어 파일 크기: {os.path.getsize(media_path)} bytes")
     logger.info(f"오디오 파일 크기: {os.path.getsize(wav_path)} bytes")
-    if person_count == "multi" and wav_path_2:
-        logger.info(f"두 번째 오디오 파일 크기: {os.path.getsize(wav_path_2)} bytes")
 
-    # ------------------------------------------------------------------
-    # ⭐ PATCHED 2026-08-31: ComfyUI's built-in LoadImage/LoadAudio nodes validate that
-    # their input resolves inside ComfyUI's OWN registered "input" directory (a security
-    # check against arbitrary path traversal) -- an arbitrary task-directory path like
-    # /task_xxx/input_image.jpg fails that check with "Custom validation failed for node:
-    # image/audio - Invalid ... file", even though the file itself is perfectly valid.
-    # This repo's Dockerfile does an UNPINNED `git clone` of ComfyUI, so a fresh rebuild
-    # can pull in a newer ComfyUI with this validation enforced more strictly than
-    # whatever version the original working endpoint happened to be built against.
-    #
-    # Fix: copy each input file into ComfyUI's registered input directory and reference
-    # it by bare filename (how LoadImage/LoadAudio normally expect to receive it) instead
-    # of by its original task-directory path.
-    # ------------------------------------------------------------------
-    COMFYUI_INPUT_DIR = "/ComfyUI/input"
-    os.makedirs(COMFYUI_INPUT_DIR, exist_ok=True)
 
-    def _stage_for_comfyui(local_path: str) -> str:
-        dest_name = f"{task_id}_{os.path.basename(local_path)}"
-        dest_path = os.path.join(COMFYUI_INPUT_DIR, dest_name)
-        shutil.copy(local_path, dest_path)
-        logger.info(f"ComfyUI input로 복사: {local_path} -> {dest_path}")
-        return dest_name  # bare filename -- resolved against COMFYUI_INPUT_DIR internally
-
-    media_filename = _stage_for_comfyui(media_path)
-    wav_filename = _stage_for_comfyui(wav_path)
-    wav_filename_2 = _stage_for_comfyui(wav_path_2) if (person_count == "multi" and wav_path_2) else None
-    # ------------------------------------------------------------------
-    # END PATCH
-    # ------------------------------------------------------------------
+    # PATCH: stage into ComfyUI's own input/ dir and reference by bare filename (see
+    # _stage_for_comfyui's docstring) -- fixes ComfyUI's VALIDATE_INPUTS rejecting
+    # arbitrary task-directory paths.
+    media_filename = _stage_for_comfyui(media_path, task_id)
+    wav_filename = _stage_for_comfyui(wav_path, task_id)
 
     # 워크플로우 노드 설정
-    if input_type == "image":
-        # I2V 워크플로우: 이미지 입력 설정
-        prompt["284"]["inputs"]["image"] = media_filename
-    else:
-        # V2V 워크플로우: 비디오 입력 설정
-        prompt["228"]["inputs"]["video"] = media_filename
+    prompt["284"]["inputs"]["image"] = media_filename
 
     # 공통 설정
     prompt["125"]["inputs"]["audio"] = wav_filename
@@ -499,16 +542,6 @@ def handler(job):
     prompt["246"]["inputs"]["value"] = height
 
     prompt["270"]["inputs"]["value"] = max_frame
-
-    # 다중 인물용 두 번째 오디오 설정
-    if person_count == "multi":
-        # 워크플로우 타입에 따라 두 번째 오디오 노드 설정
-        if input_type == "image":  # I2V_multi.json의 경우
-            if "307" in prompt:
-                prompt["307"]["inputs"]["audio"] = wav_filename_2
-        else:  # V2V_multi.json의 경우
-            if "313" in prompt:
-                prompt["313"]["inputs"]["audio"] = wav_filename_2
 
     ws_url = f"ws://{server_address}:8188/ws?clientId={client_id}"
     logger.info(f"Connecting to WebSocket: {ws_url}")
@@ -551,54 +584,39 @@ def handler(job):
             if attempt == max_attempts - 1:
                 raise Exception("웹소켓 연결 시간 초과 (3분)")
             time.sleep(5)
-    videos = get_videos(ws, prompt, input_type, person_count)
+    videos = get_videos(ws, prompt)
     ws.close()
     logger.info("웹소켓 연결 종료")
 
-    # ------------------------------------------------------------------
-    # ⭐ PATCHED 2026-08-30: the original code below grabbed the FIRST non-empty
-    # node's video and stopped -- with no logic to distinguish a silent/short
-    # video-only pass from the real audio-muxed result. Real jobs produce
-    # multiple outputs (observed: a short video-only file at one node AND a
-    # longer "-audio.mp4" file at another, downstream, node); the old code
-    # picked whichever iterated first, which was often the WRONG one.
-    #
-    # Fix: collect every candidate across every node, prefer any path whose
-    # filename contains "-audio" (the audio-muxed result), and if none is
-    # found fall back to the single largest file (a video-only pass and an
-    # audio-muxed pass of the same content differ in size, so the largest is
-    # the more complete result).
-    # ------------------------------------------------------------------
+    # 비디오가 없는 경우 처리
     output_video_path = None
     logger.info("출력 비디오 검색 중...")
 
+    # PATCH: collect every candidate across every node instead of taking the first
+    # non-empty node -- this workflow emits TWO video outputs per run (a short/silent
+    # one from an intermediate node and the real audio-muxed one from the final node),
+    # and node dict ordering is not guaranteed to put the real one first. Prefer any
+    # path containing "-audio" in the filename; otherwise fall back to the largest file.
     all_candidates = []
     for node_id in videos:
         if videos[node_id]:
             for path in videos[node_id]:
                 logger.info(f"노드 {node_id}에서 후보 비디오 발견: {path}")
-                all_candidates.append((node_id, path))
+                all_candidates.append(path)
         else:
             logger.info(f"노드 {node_id}는 비어있음")
 
-    if all_candidates:
-        audio_candidates = [
-            (n, p) for n, p in all_candidates if "-audio" in os.path.basename(p)
-        ]
-        if audio_candidates:
-            node_id, output_video_path = audio_candidates[0]
-            logger.info(f"오디오가 포함된 비디오 선택: 노드 {node_id} -> {output_video_path}")
+    audio_candidates = [p for p in all_candidates if "-audio" in os.path.basename(p)]
+    if audio_candidates:
+        output_video_path = audio_candidates[0]
+        logger.info(f"'-audio' 파일명을 가진 비디오를 선택: {output_video_path}")
+    elif all_candidates:
+        existing = [p for p in all_candidates if os.path.exists(p)]
+        if existing:
+            output_video_path = max(existing, key=os.path.getsize)
+            logger.info(f"가장 큰 파일을 선택: {output_video_path}")
         else:
-            node_id, output_video_path = max(
-                all_candidates,
-                key=lambda np: os.path.getsize(np[1]) if os.path.exists(np[1]) else 0,
-            )
-            logger.info(
-                f"'-audio' 파일 없음 -- 가장 큰 파일 선택: 노드 {node_id} -> {output_video_path}"
-            )
-    # ------------------------------------------------------------------
-    # END PATCH
-    # ------------------------------------------------------------------
+            output_video_path = all_candidates[0]
 
     if not output_video_path:
         logger.error("출력 비디오를 찾을 수 없습니다. 모든 노드가 비어있습니다.")
@@ -649,30 +667,52 @@ def handler(job):
         except Exception as e:
             logger.error(f"❌ 비디오 복사 실패: {e}")
             return {"error": f"비디오 복사 실패: {e}"}
-    else:
-        # 네트워크 볼륨 미사용: Base64 인코딩하여 반환
-        logger.info("Base64 인코딩 시작")
+
+    elif job_input.get("return_url", False):
+        # R2 업로드: Base64 인코딩 대신 R2에 업로드하고 URL 반환
+        logger.info("R2 업로드 시작")
         logger.info(f"비디오 파일 경로: {output_video_path}")
 
         try:
-            # 파일 크기 확인
-            file_size = os.path.getsize(output_video_path)
-            logger.info(f"원본 파일 크기: {file_size} bytes")
-
-            # 파일을 읽어 base64 인코딩
+            # 파일 읽기
             with open(output_video_path, "rb") as f:
-                video_data = base64.b64encode(f.read()).decode("utf-8")
+                video_bytes = f.read()
 
-            encoded_size = len(video_data)
-            logger.info(f"Base64 인코딩 완료: {encoded_size} 문자")
-            logger.info(
-                f"✅ Base64 인코딩된 비디오 반환: {truncate_base64_for_log(video_data)}"
-            )
-            return {"video": video_data}
+            file_name = f"{task_id}.mp4"
+            video_url = upload_to_r2(video_bytes, file_name)
 
+            if video_url:
+                return {"video_url": video_url}
+            else:
+                logger.warning("R2 업로드 실패, Base64 비디오를 반환합니다.")
+                # 업로드 실패 시 아래 Base64 반환 로직으로 진행 (fall-through)
         except Exception as e:
-            logger.error(f"❌ Base64 인코딩 실패: {e}")
-            return {"error": f"Base64 인코딩 실패: {e}"}
+             logger.error(f"❌ R2 업로드 실패: {e}")
+             # 에러 발생 시 아래 Base64 반환 로직으로 진행
+
+    # 네트워크 볼륨 미사용 및 R2 업로드 미사용/실패: Base64 인코딩하여 반환
+    logger.info("Base64 인코딩 시작")
+    logger.info(f"비디오 파일 경로: {output_video_path}")
+
+    try:
+        # 파일 크기 확인
+        file_size = os.path.getsize(output_video_path)
+        logger.info(f"원본 파일 크기: {file_size} bytes")
+
+        # 파일을 읽어 base64 인코딩
+        with open(output_video_path, "rb") as f:
+            video_data = base64.b64encode(f.read()).decode("utf-8")
+
+        encoded_size = len(video_data)
+        logger.info(f"Base64 인코딩 완료: {encoded_size} 문자")
+        logger.info(
+            f"✅ Base64 인코딩된 비디오 반환: {truncate_base64_for_log(video_data)}"
+        )
+        return {"video": video_data}
+
+    except Exception as e:
+        logger.error(f"❌ Base64 인코딩 실패: {e}")
+        return {"error": f"Base64 인코딩 실패: {e}"}
 
 
 runpod.serverless.start({"handler": handler})
