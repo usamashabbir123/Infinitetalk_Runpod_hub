@@ -38,6 +38,19 @@ RUN cd /ComfyUI/custom_nodes && \
     cd ComfyUI-WanVideoWrapper && \
     pip install -r requirements.txt
 
+# PATCH: pin transformers. ComfyUI-WanVideoWrapper's own multitalk/wav2vec2.py hand-
+# reimplements Wav2Vec2Model.forward() by calling transformers internals directly
+# (see its own history: "Fix for transformers 4.53.0", 2025-07-01 -- the last time this
+# file was touched). None of this project's requirements.txt files pin transformers, so
+# an unpinned build pulls whatever is newest on PyPI (5.x as of this build), whose
+# Wav2Vec2Encoder internals have moved on since that fix -- this is what caused
+# `embeddings.hidden_states` to come back None (TypeError: 'NoneType' object is not
+# subscriptable) in MultiTalkWav2VecEmbeds. ComfyUI's own requirements.txt only pins
+# `transformers>=4.50.3`, so 4.53.0 satisfies every other constraint in this image.
+# Installed LAST (after every custom node's own requirements.txt) so nothing upgrades
+# it back to latest afterward.
+RUN pip install "transformers==4.53.0"
+
 
 # RUN wget -q https://huggingface.co/Kijai/WanVideo_comfy_GGUF/resolve/main/InfiniteTalk/Wan2_1-InfiniteTalk_Single_Q8.gguf -O /ComfyUI/models/diffusion_models/Wan2_1-InfiniteTalk_Single_Q8.gguf
 # RUN wget -q https://huggingface.co/Kijai/WanVideo_comfy_GGUF/resolve/main/InfiniteTalk/Wan2_1-InfiniteTalk_Multi_Q8.gguf -O /ComfyUI/models/diffusion_models/Wan2_1-InfiniteTalk_Multi_Q8.gguf

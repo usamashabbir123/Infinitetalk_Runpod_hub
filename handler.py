@@ -32,6 +32,22 @@ def truncate_base64_for_log(base64_str, max_length=50):
 server_address = os.getenv("SERVER_ADDRESS", "127.0.0.1")
 client_id = str(uuid.uuid4())
 
+# PATCH: ComfyUI's LoadImage/LoadAudio nodes validate that the given filename resolves
+# inside ComfyUI's OWN registered input/ directory (VALIDATE_INPUTS) -- an arbitrary
+# task_id-based path elsewhere on disk fails with "Custom validation failed for node:
+# X - Invalid Y file" even though the file genuinely exists. Stage every input file into
+# ComfyUI's input dir under a unique name and reference it by bare filename instead.
+COMFYUI_INPUT_DIR = "/ComfyUI/input"
+
+
+def _stage_for_comfyui(local_path, task_id):
+    os.makedirs(COMFYUI_INPUT_DIR, exist_ok=True)
+    dest_name = f"{task_id}_{os.path.basename(local_path)}"
+    dest_path = os.path.join(COMFYUI_INPUT_DIR, dest_name)
+    shutil.copy(local_path, dest_path)
+    logger.info(f"✅ ComfyUI input 디렉토리로 복사: {local_path} -> {dest_path}")
+    return dest_name
+
 
 def download_file_from_url(url, output_path):
     """URL에서 파일을 다운로드하는 함수"""
@@ -510,11 +526,17 @@ def handler(job):
     logger.info(f"오디오 파일 크기: {os.path.getsize(wav_path)} bytes")
 
 
+    # PATCH: stage into ComfyUI's own input/ dir and reference by bare filename (see
+    # _stage_for_comfyui's docstring) -- fixes ComfyUI's VALIDATE_INPUTS rejecting
+    # arbitrary task-directory paths.
+    media_filename = _stage_for_comfyui(media_path, task_id)
+    wav_filename = _stage_for_comfyui(wav_path, task_id)
+
     # 워크플로우 노드 설정
-    prompt["284"]["inputs"]["image"] = media_path
+    prompt["284"]["inputs"]["image"] = media_filename
 
     # 공통 설정
-    prompt["125"]["inputs"]["audio"] = wav_path
+    prompt["125"]["inputs"]["audio"] = wav_filename
     prompt["241"]["inputs"]["positive_prompt"] = prompt_text
     prompt["245"]["inputs"]["value"] = width
     prompt["246"]["inputs"]["value"] = height
@@ -570,13 +592,31 @@ def handler(job):
     output_video_path = None
     logger.info("출력 비디오 검색 중...")
 
+    # PATCH: collect every candidate across every node instead of taking the first
+    # non-empty node -- this workflow emits TWO video outputs per run (a short/silent
+    # one from an intermediate node and the real audio-muxed one from the final node),
+    # and node dict ordering is not guaranteed to put the real one first. Prefer any
+    # path containing "-audio" in the filename; otherwise fall back to the largest file.
+    all_candidates = []
     for node_id in videos:
         if videos[node_id]:
-            output_video_path = videos[node_id][0]
-            logger.info(f"노드 {node_id}에서 출력 비디오 발견: {output_video_path}")
-            break
+            for path in videos[node_id]:
+                logger.info(f"노드 {node_id}에서 후보 비디오 발견: {path}")
+                all_candidates.append(path)
         else:
             logger.info(f"노드 {node_id}는 비어있음")
+
+    audio_candidates = [p for p in all_candidates if "-audio" in os.path.basename(p)]
+    if audio_candidates:
+        output_video_path = audio_candidates[0]
+        logger.info(f"'-audio' 파일명을 가진 비디오를 선택: {output_video_path}")
+    elif all_candidates:
+        existing = [p for p in all_candidates if os.path.exists(p)]
+        if existing:
+            output_video_path = max(existing, key=os.path.getsize)
+            logger.info(f"가장 큰 파일을 선택: {output_video_path}")
+        else:
+            output_video_path = all_candidates[0]
 
     if not output_video_path:
         logger.error("출력 비디오를 찾을 수 없습니다. 모든 노드가 비어있습니다.")
