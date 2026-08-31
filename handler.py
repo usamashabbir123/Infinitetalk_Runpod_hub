@@ -566,6 +566,26 @@ def handler(job):
         prompt["314"]["inputs"]["frame_window_size"] = job_input["frame_window_size"]
         logger.info(f"frame_window_size 오버라이드: {job_input['frame_window_size']}")
 
+    # PATCH: expose node 194 (MultiTalkWav2VecEmbeds)'s motion-quality knobs too, same
+    # opt-in override pattern -- unchanged defaults unless the caller explicitly asks.
+    # audio_scale/audio_cfg_scale control how strongly audio energy drives mouth motion
+    # amplitude (too high -> exaggerated/frantic flapping vs the real speech energy);
+    # smooth_transients/add_noise_floor damp sudden per-frame jumps in that motion, which
+    # is the other real lever (besides frame timing) for "natural vs frantic" motion --
+    # not just how FAST the mouth cycles, but how JERKY each individual cycle looks.
+    if "audio_scale" in job_input:
+        prompt["194"]["inputs"]["audio_scale"] = job_input["audio_scale"]
+        logger.info(f"audio_scale 오버라이드: {job_input['audio_scale']}")
+    if "audio_cfg_scale" in job_input:
+        prompt["194"]["inputs"]["audio_cfg_scale"] = job_input["audio_cfg_scale"]
+        logger.info(f"audio_cfg_scale 오버라이드: {job_input['audio_cfg_scale']}")
+    if "smooth_transients" in job_input:
+        prompt["194"]["inputs"]["smooth_transients"] = job_input["smooth_transients"]
+        logger.info(f"smooth_transients 오버라이드: {job_input['smooth_transients']}")
+    if "add_noise_floor" in job_input:
+        prompt["194"]["inputs"]["add_noise_floor"] = job_input["add_noise_floor"]
+        logger.info(f"add_noise_floor 오버라이드: {job_input['add_noise_floor']}")
+
     ws_url = f"ws://{server_address}:8188/ws?clientId={client_id}"
     logger.info(f"Connecting to WebSocket: {ws_url}")
 
