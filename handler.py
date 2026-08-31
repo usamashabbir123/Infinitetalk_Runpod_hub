@@ -543,6 +543,29 @@ def handler(job):
 
     prompt["270"]["inputs"]["value"] = max_frame
 
+    # PATCH: expose SkyReelsV3's sliding-window constants (node 314) as job_input
+    # overrides. These were hardcoded (frame_window_size=81, motion_frame=5,
+    # drop_frames=12) and -- confirmed empirically -- are what ACTUALLY determines the
+    # final output frame count, NOT max_frame/node 270 (that only sets audio-embedding
+    # length for conditioning). The real formula: total_frames = frame_window_size +
+    # (num_windows - 1) * (frame_window_size - drop_frames - motion_frame). With the
+    # defaults, a 4-window job always outputs 81 + 3*(81-12-5) = 273 frames regardless
+    # of how much real audio-driven "target" length is needed -- a structural overshoot
+    # (observed: 273 frames / 10.92s generated for 9.92s / 248-frame-target audio, on
+    # TWO separate max_frame values (248 and 329) that produced identical 273-frame
+    # output). Allowing drop_frames to be overridden per-job lets the caller tune the
+    # per-window contribution so total_frames converges on the real target instead of
+    # overshooting by a fixed ~25-frame (~1s) window-quantization remainder.
+    if "drop_frames" in job_input:
+        prompt["314"]["inputs"]["drop_frames"] = job_input["drop_frames"]
+        logger.info(f"drop_frames 오버라이드: {job_input['drop_frames']}")
+    if "motion_frame" in job_input:
+        prompt["314"]["inputs"]["motion_frame"] = job_input["motion_frame"]
+        logger.info(f"motion_frame 오버라이드: {job_input['motion_frame']}")
+    if "frame_window_size" in job_input:
+        prompt["314"]["inputs"]["frame_window_size"] = job_input["frame_window_size"]
+        logger.info(f"frame_window_size 오버라이드: {job_input['frame_window_size']}")
+
     ws_url = f"ws://{server_address}:8188/ws?clientId={client_id}"
     logger.info(f"Connecting to WebSocket: {ws_url}")
 
